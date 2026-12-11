@@ -53,17 +53,6 @@ variable "litellm_master_key" {
   sensitive   = true
 }
 
-variable "litellm_master_key_secret_id" {
-  description = "Resource ID of an existing Secret Manager secret (projects/PROJECT/secrets/NAME) whose latest version holds the LiteLLM master key."
-  type        = string
-  default     = null
-
-  validation {
-    condition     = var.litellm_master_key_secret_id == null || (can(regex("^projects/[^/]+/secrets/[^/]+$", var.litellm_master_key_secret_id)) && var.litellm_master_key == "")
-    error_message = "Use a full Secret Manager secret ID for litellm_master_key_secret_id and leave litellm_master_key empty."
-  }
-}
-
 variable "litellm_license" {
   description = <<-EOT
     LiteLLM enterprise license string. When set, the stack creates a
@@ -98,31 +87,6 @@ variable "create_runtime" {
   default     = true
 }
 
-variable "runtime_service_account_email" {
-  description = "Email of an existing service account for the gateway, backend, and migration job. The caller manages its project-level IAM grants."
-  type        = string
-  default     = null
-
-  validation {
-    condition     = var.runtime_service_account_email == null || can(regex("^[^@\\s]+@[^@\\s]+\\.gserviceaccount\\.com$", var.runtime_service_account_email))
-    error_message = "runtime_service_account_email must be a Google service account email."
-  }
-}
-
-variable "ui_service_account_email" {
-  description = "Email of an existing service account for the Cloud Run UI. It should have no project roles and must be separate from the runtime service account."
-  type        = string
-  default     = null
-
-  validation {
-    condition = var.ui_service_account_email == null || (
-      can(regex("^[^@\\s]+@[^@\\s]+\\.gserviceaccount\\.com$", var.ui_service_account_email)) &&
-      var.ui_service_account_email != var.runtime_service_account_email
-    )
-    error_message = "ui_service_account_email must be a Google service account email distinct from runtime_service_account_email."
-  }
-}
-
 variable "network_id" {
   description = "Existing VPC network resource ID (`projects/<host-project>/global/networks/<name>`). When set, no VPC or subnet is created. A VPC connector requires this network to be in the deployment project when create_runtime is true."
   type        = string
@@ -155,49 +119,63 @@ variable "vpc_connector_cidr" {
   default     = "10.41.0.0/28"
 }
 
-# ---------- Image ----------
+# ---------- Component images ----------
 #
 # Cloud Run only pulls from Artifact Registry, [region.]gcr.io, or
-# docker.io and rejects arbitrary registries (notably ghcr.io) at apply
-# time. The image lives on GHCR upstream, so any real deploy must either
-# set `image_registry` to an Artifact Registry remote repository pointed at
-# ghcr.io (e.g. `us-central1-docker.pkg.dev/my-proj/litellm/berriai`) or
-# set `image` to the full URI of a copy you mirrored yourself.
+# docker.io — it rejects arbitrary registries (notably ghcr.io) at apply
+# time. The four images live on GHCR upstream, so any real deploy must
+# either set `image_registry` to an Artifact Registry remote repository
+# pointed at ghcr.io (e.g. `us-central1-docker.pkg.dev/my-proj/litellm/berriai`)
+# or override the per-component `*_image` vars individually with full URIs.
 
 variable "image_registry" {
   description = <<-EOT
-    Registry path prefix used to compose the LiteLLM image URI as
-    `<image_registry>/litellm:<image_tag>`. The default (`ghcr.io/berriai`)
-    only works on registries Cloud Run accepts: for GHCR-backed deploys,
-    create an Artifact Registry remote repository pointed at
-    `https://ghcr.io` and set this to that repo's path
+    Registry path prefix used to compose the four LiteLLM image URIs as
+    `<image_registry>/litellm-<component>:<image_tag>`. The default
+    (`ghcr.io/berriai`) only works on registries Cloud Run accepts — for
+    GHCR-backed deploys, create an Artifact Registry remote repository
+    pointed at `https://ghcr.io` and set this to that repo's path
     (e.g. `us-central1-docker.pkg.dev/<project>/<remote-repo>/berriai`).
-    `image` bypasses this entirely when set.
+    Per-component overrides (`gateway_image`, `backend_image`, `ui_image`,
+    `migrations_image`) bypass this entirely when set.
   EOT
   type        = string
   default     = "ghcr.io/berriai"
 }
 
 variable "image_tag" {
-  description = "Tag of the LiteLLM image when composed from `image_registry`. A published module version ships with this stamped to its own release tag, which matches the `v`-prefixed tag published to GHCR for the same LiteLLM release. Set it to pin a different LiteLLM release. When sourcing the module from a git ref of the monorepo it has no default and must be set. Tags older than the one a module version ships with have no component entrypoint and only run the monolithic proxy."
+  description = "Tag applied to all four litellm-* images when composed from `image_registry`. Bump in lockstep when bumping LiteLLM. Must match a tag actually published to GHCR — the split images use the `v`-prefixed semver convention (e.g. `v1.86.0-dev`)."
   type        = string
-  default     = "v1.113.2"
-  nullable    = false
-
-  validation {
-    condition     = !var.create_runtime || var.image_tag != "" || var.image != ""
-    error_message = "image_tag is empty. Published module versions (registry.terraform.io/modules/BerriAI/litellm) ship with it stamped to their own release. A git ref of the monorepo has no published images of its own, so set image_tag to a published LiteLLM release tag or set image to a full URI."
-  }
+  default     = "v1.108.30"
 }
 
-variable "image" {
+variable "gateway_image" {
+  description = "Full image URI for the gateway. Empty (default) composes from `image_registry` + `image_tag`. Public images or Artifact Registry only — Cloud Run won't authenticate against arbitrary private registries."
+  type        = string
+  default     = ""
+}
+
+variable "backend_image" {
+  description = "Full image URI for the backend. Empty (default) composes from `image_registry` + `image_tag`."
+  type        = string
+  default     = ""
+}
+
+variable "ui_image" {
+  description = "Full image URI for the UI. Empty (default) composes from `image_registry` + `image_tag`."
+  type        = string
+  default     = ""
+}
+
+variable "migrations_image" {
   description = <<-EOT
-    Full URI of the one LiteLLM image every Cloud Run service and the
-    migrations Job run. Its entrypoint picks the process from the first
-    argument (`gateway`, `backend`, `ui`, `migrations`, `metrics`,
-    `collector`). Empty (default) composes from `image_registry` +
-    `image_tag`. Public images or Artifact Registry only: Cloud Run won't
-    authenticate against arbitrary private registries.
+    Full image URI for the one-off prisma migration Cloud Run Job. Empty
+    (default) composes from `image_registry` + `image_tag` as
+    `litellm-migrations`. Built from `migrations/Dockerfile` — slim image
+    whose ENTRYPOINT runs `python3 /app/run.py` (assembles DATABASE_URL
+    from DATABASE_* env vars via DatabaseURLSettings, then runs
+    `prisma migrate deploy`). Should track the same release tag as
+    gateway/backend/ui.
   EOT
   type        = string
   default     = ""
@@ -268,7 +246,7 @@ variable "gateway_pool_max_client_conn" {
 }
 
 # Cloud Run autoscales out of the box (request-rate driven). The min/max
-# bounds mirror the HPA replica bounds in litellm/deploy/helm/litellm/values.yaml so each
+# bounds mirror the HPA replica bounds in helm/litellm/values.yaml so each
 # stack scales over the same range. Cloud Run has no direct CPU-utilization
 # target; the request-concurrency knob below is the closest analog.
 
@@ -387,17 +365,6 @@ variable "db_username" {
   default     = "litellm_app"
 }
 
-variable "db_password_secret_id" {
-  description = "Resource ID of an existing Secret Manager secret (projects/PROJECT/secrets/NAME) whose latest version holds the password for the customer-managed Cloud SQL app user."
-  type        = string
-  default     = null
-
-  validation {
-    condition     = var.db_password_secret_id == null || can(regex("^projects/[^/]+/secrets/[^/]+$", var.db_password_secret_id))
-    error_message = "db_password_secret_id must be a full Secret Manager secret ID."
-  }
-}
-
 variable "lb_domains" {
   description = <<-EOT
     DNS names for a Google-managed SSL certificate fronting the LB. When
@@ -411,37 +378,6 @@ variable "lb_domains" {
   EOT
   type        = list(string)
   default     = []
-}
-
-variable "private_ingress" {
-  description = <<-EOT
-    Configure a regional internal Application Load Balancer. For a module-created VPC, provide a dedicated proxy_subnet_cidr. For an existing VPC, provide the frontend subnetwork_id and either provide proxy_subnet_cidr or provision an active regional managed proxy-only subnet yourself. For HTTPS, provide a regional Compute Engine SSL certificate ID and set lb_domains to the private DNS names it covers.
-  EOT
-  type = object({
-    subnetwork_id      = optional(string)
-    proxy_subnet_cidr  = optional(string)
-    ssl_certificate_id = optional(string)
-  })
-  default = null
-
-  validation {
-    condition = !var.create_runtime || var.private_ingress == null ? true : (
-      var.network_id == "" ? (
-        var.private_ingress.subnetwork_id == null && var.private_ingress.proxy_subnet_cidr != null
-        ) : (
-        var.private_ingress.subnetwork_id != null
-      )
-    )
-    error_message = "Private ingress needs proxy_subnet_cidr for a module-created VPC, or subnetwork_id for an existing VPC."
-  }
-
-  validation {
-    condition = !var.create_runtime || var.private_ingress == null ? true : (
-      var.private_ingress.ssl_certificate_id != null ? length(var.lb_domains) > 0 :
-      length(var.lb_domains) == 0 && var.allow_plaintext_lb
-    )
-    error_message = "For private HTTPS ingress, set ssl_certificate_id and lb_domains. For private HTTP ingress, leave both unset and set allow_plaintext_lb = true."
-  }
 }
 
 variable "allow_plaintext_lb" {
@@ -605,12 +541,6 @@ variable "otel_environment_name" {
   default     = ""
 }
 
-variable "turn_off_message_logging" {
-  description = "Set litellm_settings.turn_off_message_logging in the proxy configuration to redact prompts and responses from LiteLLM message logging."
-  type        = bool
-  default     = false
-}
-
 variable "otel_capture_message_content" {
   description = <<-EOT
     Value for OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT. Default
@@ -633,7 +563,8 @@ variable "gateway_metrics_port" {
     Serve Prometheus /metrics from a `metrics` sidecar container in the
     gateway Cloud Run service on this port (a whole number 1-65535, not 4000
     or 13133), so the collector's scrape never runs on an inference worker.
-    The sidecar runs the `metrics` component of the image and aggregates the
+    The sidecar runs the gateway image with
+    `python -m litellm.proxy.prometheus_metrics_server` and aggregates the
     workers' PROMETHEUS_MULTIPROC_DIR samples over an in-memory volume shared
     with the gateway container. Cloud Run only routes ingress to the gateway
     container, so the sidecar port is reachable on localhost inside the
@@ -641,7 +572,7 @@ variable "gateway_metrics_port" {
     (gateway_metrics_collector_image) scrapes it and writes the series to
     Cloud Monitoring. The load balancer keeps serving the authenticated
     /metrics on the gateway port as before. Null (the default) leaves /metrics
-    on the gateway port only.
+    on the gateway port only. Needs gateway_image v1.101.0 or newer.
   EOT
   type        = number
   default     = null
@@ -665,7 +596,14 @@ variable "gateway_metrics_collector_image" {
 
 # ---------- Enterprise billing metrics ----------
 #
-# License-gated request metering. The client secret is stored in Secret Manager.
+# License-gated request metering. Opt-in and gated entirely on
+# billing_metrics_endpoint: leave it empty (the default) and nothing
+# metering-related is added to the container env. Set it and gateway +
+# backend export billable-request counts over OTLP/HTTP, authenticating to
+# the collector with an mTLS client cert. The proxy accepts the cert, key,
+# and CA as either a file path or literal PEM content, so on Cloud Run they
+# are injected straight from Secret Manager as env vars and no volume is
+# needed.
 
 variable "billing_metrics_endpoint" {
   description = <<-EOT
@@ -677,49 +615,52 @@ variable "billing_metrics_endpoint" {
   EOT
   type        = string
   default     = ""
-
-  validation {
-    condition = !var.create_runtime || var.billing_metrics_endpoint == "" || (
-      var.billing_metrics_client_id != "" && var.billing_metrics_client_secret != ""
-    )
-    error_message = "billing_metrics_client_id and billing_metrics_client_secret are required when billing_metrics_endpoint is set and create_runtime is true."
-  }
 }
 
-variable "billing_metrics_client_id" {
+variable "billing_metrics_client_cert_pem" {
   description = <<-EOT
-    Cognito OAuth2 client ID exposed to the gateway and backend as
-    LITELLM_BILLING_METRICS_CLIENT_ID. Required when billing_metrics_endpoint
-    is set.
-  EOT
-  type        = string
-  default     = ""
-}
-
-variable "billing_metrics_client_secret" {
-  description = <<-EOT
-    Cognito OAuth2 client secret stored in Secret Manager and exposed to
-    the gateway and backend as LITELLM_BILLING_METRICS_CLIENT_SECRET.
-    Required when billing_metrics_endpoint is set.
+    PEM content of the mTLS client certificate issued for this deployment.
+    When billing_metrics_endpoint is set, the stack stores this in a
+    `<tenant>-litellm-<env>-billing-metrics-client-cert` Secret Manager
+    entry, grants the runtime SA accessor on it, and exposes it to gateway +
+    backend as LITELLM_BILLING_METRICS_CLIENT_CERT. Required whenever
+    metering is enabled.
   EOT
   type        = string
   default     = ""
   sensitive   = true
 }
 
-variable "billing_metrics_token_url" {
+variable "billing_metrics_client_key_pem" {
   description = <<-EOT
-    Cognito OAuth2 client-credentials token endpoint exposed to gateway and
-    backend as LITELLM_BILLING_METRICS_TOKEN_URL.
+    PEM content of the private key matching
+    billing_metrics_client_cert_pem. Stored in a
+    `<tenant>-litellm-<env>-billing-metrics-client-key` Secret Manager entry
+    and exposed as LITELLM_BILLING_METRICS_CLIENT_KEY. Required whenever
+    metering is enabled.
   EOT
   type        = string
-  default     = "https://litellm-prod.auth.us-west-1.amazoncognito.com/oauth2/token"
+  default     = ""
+  sensitive   = true
+}
+
+variable "billing_metrics_ca_cert_pem" {
+  description = <<-EOT
+    PEM content of the CA bundle used to verify the metering collector.
+    Only needed for private or test collectors whose CA is not in the
+    system trust store; telemetry.litellm.ai is publicly trusted, so leave
+    this empty for production. When set, it is exposed as
+    LITELLM_BILLING_METRICS_CA_CERT.
+  EOT
+  type        = string
+  default     = ""
+  sensitive   = true
 }
 
 # ---------- Collector sidecar ----------
 #
 # Opt-in offload of spend tracking from the gateway's uvicorn workers to a
-# `collector` component sidecar container in the same Cloud Run
+# `python -m litellm.proxy.collector` sidecar container in the same Cloud Run
 # instance (helm's `gateway.collector`, mirrors the AWS stack). Containers
 # in one instance share localhost, so the sidecar listens on loopback TCP.
 # Disabled (the default) adds nothing to the service.
