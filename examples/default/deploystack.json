@@ -25,7 +25,7 @@
     {
       "name": "image_tag",
       "description": "Tag of the litellm image every workload (gateway, backend, ui, migrations) runs",
-      "default": "v1.113.2"
+      "default": "v1.114.0-rc.3"
     },
     {
       "name": "image_registry",
