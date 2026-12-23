@@ -1,28 +1,20 @@
-locals {
-  create_runtime_service_account = var.runtime_service_account_email == null
-  runtime_service_account_id     = "${local.name}-runtime"
-  ui_service_account_id          = "${local.name}-ui-runtime"
-  runtime_service_account_email  = local.create_runtime_service_account ? google_service_account.runtime[0].email : var.runtime_service_account_email
-  planned_runtime_account_email  = local.create_runtime_service_account ? "${local.runtime_service_account_id}@${var.project_id}.iam.gserviceaccount.com" : var.runtime_service_account_email
-  planned_ui_account_email       = var.ui_service_account_email == null ? "${local.ui_service_account_id}@${var.project_id}.iam.gserviceaccount.com" : var.ui_service_account_email
-}
-
-moved {
-  from = google_service_account.runtime
-  to   = google_service_account.runtime[0]
-}
-
 # Runtime SA used by the gateway, backend, and migration job — has Cloud
 # SQL client + Secret Manager accessor on every managed/extra secret. The
 # UI deliberately uses a *different* SA (below) so a compromised UI
 # container can't read master_key / db_password / license / ui_password /
 # provider creds via the metadata service.
 resource "google_service_account" "runtime" {
-  count = local.create_runtime_service_account ? 1 : 0
-
-  project      = var.project_id
-  account_id   = local.runtime_service_account_id
+  account_id   = "${local.name}-runtime"
   display_name = "LiteLLM Cloud Run runtime"
+
+  lifecycle {
+    precondition {
+      condition = !var.create_runtime || var.billing_metrics_endpoint == "" || (
+        var.billing_metrics_client_cert_pem != "" && var.billing_metrics_client_key_pem != ""
+      )
+      error_message = "billing_metrics_client_cert_pem and billing_metrics_client_key_pem are both required when billing_metrics_endpoint is set and create_runtime is true."
+    }
+  }
 }
 
 # UI runtime SA — no role bindings. The UI is static nginx with no DB,
@@ -31,41 +23,33 @@ resource "google_service_account" "runtime" {
 # project's serverless service agent (not this SA), so it doesn't need
 # artifactregistry.reader either.
 resource "google_service_account" "ui_runtime" {
-  count = var.create_runtime && var.ui_service_account_email == null ? 1 : 0
+  count = var.create_runtime ? 1 : 0
 
-  project      = var.project_id
-  account_id   = local.ui_service_account_id
+  account_id   = "${local.name}-ui-runtime"
   display_name = "LiteLLM Cloud Run UI runtime (no data-plane access)"
-}
-
-moved {
-  from = google_project_iam_member.runtime_cloudsql
-  to   = google_project_iam_member.runtime_cloudsql[0]
 }
 
 # Cloud SQL client — lets the Cloud Run services connect to the instance
 # over private IP via the VPC connector.
 resource "google_project_iam_member" "runtime_cloudsql" {
-  count = local.create_runtime_service_account ? 1 : 0
-
   project = var.project_id
   role    = "roles/cloudsql.client"
-  member  = "serviceAccount:${local.runtime_service_account_email}"
+  member  = "serviceAccount:${google_service_account.runtime.email}"
 }
 
 # Secret Manager accessor — managed secrets first (split out as separate
 # resources because their IDs are computed-at-apply and can't drive a
 # for_each).
 resource "google_secret_manager_secret_iam_member" "master_key" {
-  secret_id = local.master_key_secret_id
+  secret_id = google_secret_manager_secret.master_key.id
   role      = "roles/secretmanager.secretAccessor"
-  member    = "serviceAccount:${local.runtime_service_account_email}"
+  member    = "serviceAccount:${google_service_account.runtime.email}"
 }
 
 resource "google_secret_manager_secret_iam_member" "db_password" {
-  secret_id = local.db_password_secret_id
+  secret_id = google_secret_manager_secret.db_password.id
   role      = "roles/secretmanager.secretAccessor"
-  member    = "serviceAccount:${local.runtime_service_account_email}"
+  member    = "serviceAccount:${google_service_account.runtime.email}"
 }
 
 # License secret accessor — only created when var.litellm_license is set.
@@ -74,7 +58,7 @@ resource "google_secret_manager_secret_iam_member" "license" {
 
   secret_id = google_secret_manager_secret.license[0].id
   role      = "roles/secretmanager.secretAccessor"
-  member    = "serviceAccount:${local.runtime_service_account_email}"
+  member    = "serviceAccount:${google_service_account.runtime.email}"
 }
 
 # UI password secret accessor — only created when var.ui_password is set.
@@ -83,7 +67,7 @@ resource "google_secret_manager_secret_iam_member" "ui_password" {
 
   secret_id = google_secret_manager_secret.ui_password[0].id
   role      = "roles/secretmanager.secretAccessor"
-  member    = "serviceAccount:${local.runtime_service_account_email}"
+  member    = "serviceAccount:${google_service_account.runtime.email}"
 }
 
 # User-supplied extras. Dedupe on the secret resource ID — two different
@@ -94,7 +78,7 @@ resource "google_secret_manager_secret_iam_member" "extras" {
 
   secret_id = each.value
   role      = "roles/secretmanager.secretAccessor"
-  member    = "serviceAccount:${local.runtime_service_account_email}"
+  member    = "serviceAccount:${google_service_account.runtime.email}"
 }
 
 # OTEL_HEADERS secret accessor — only created when var.otel_headers_secret
@@ -104,15 +88,33 @@ resource "google_secret_manager_secret_iam_member" "otel_headers" {
 
   secret_id = var.otel_headers_secret
   role      = "roles/secretmanager.secretAccessor"
-  member    = "serviceAccount:${local.runtime_service_account_email}"
+  member    = "serviceAccount:${google_service_account.runtime.email}"
 }
 
-resource "google_secret_manager_secret_iam_member" "billing_metrics_client_secret" {
-  count = local.billing_metrics_client_secret_enabled ? 1 : 0
+# Billing-metrics mTLS accessors — only created when request metering is
+# enabled and the matching PEM was supplied.
+resource "google_secret_manager_secret_iam_member" "billing_metrics_client_cert" {
+  count = local.billing_metrics_client_cert_enabled ? 1 : 0
 
-  secret_id = google_secret_manager_secret.billing_metrics_client_secret[0].id
+  secret_id = google_secret_manager_secret.billing_metrics_client_cert[0].id
   role      = "roles/secretmanager.secretAccessor"
-  member    = "serviceAccount:${local.runtime_service_account_email}"
+  member    = "serviceAccount:${google_service_account.runtime.email}"
+}
+
+resource "google_secret_manager_secret_iam_member" "billing_metrics_client_key" {
+  count = local.billing_metrics_client_key_enabled ? 1 : 0
+
+  secret_id = google_secret_manager_secret.billing_metrics_client_key[0].id
+  role      = "roles/secretmanager.secretAccessor"
+  member    = "serviceAccount:${google_service_account.runtime.email}"
+}
+
+resource "google_secret_manager_secret_iam_member" "billing_metrics_ca_cert" {
+  count = local.billing_metrics_ca_cert_enabled ? 1 : 0
+
+  secret_id = google_secret_manager_secret.billing_metrics_ca_cert[0].id
+  role      = "roles/secretmanager.secretAccessor"
+  member    = "serviceAccount:${google_service_account.runtime.email}"
 }
 
 resource "google_secret_manager_secret_iam_member" "metrics_run_monitoring" {
@@ -120,21 +122,21 @@ resource "google_secret_manager_secret_iam_member" "metrics_run_monitoring" {
 
   secret_id = google_secret_manager_secret.metrics_run_monitoring[0].id
   role      = "roles/secretmanager.secretAccessor"
-  member    = "serviceAccount:${local.runtime_service_account_email}"
+  member    = "serviceAccount:${google_service_account.runtime.email}"
 }
 
 resource "google_project_iam_member" "runtime_metric_writer" {
-  count = local.metrics_enabled && local.create_runtime_service_account ? 1 : 0
+  count = local.metrics_enabled ? 1 : 0
 
   project = var.project_id
   role    = "roles/monitoring.metricWriter"
-  member  = "serviceAccount:${local.runtime_service_account_email}"
+  member  = "serviceAccount:${google_service_account.runtime.email}"
 }
 
 resource "google_project_iam_member" "runtime_log_writer" {
-  count = local.metrics_enabled && local.create_runtime_service_account ? 1 : 0
+  count = local.metrics_enabled ? 1 : 0
 
   project = var.project_id
   role    = "roles/logging.logWriter"
-  member  = "serviceAccount:${local.runtime_service_account_email}"
+  member  = "serviceAccount:${google_service_account.runtime.email}"
 }
