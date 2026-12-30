@@ -62,27 +62,40 @@ locals {
     { name = "OTEL_HEADERS", secret = var.otel_headers_secret, version = "latest" },
   ] : []
 
-  # Enterprise request metering, gated on billing_metrics_endpoint.
-  billing_metrics_enabled               = var.billing_metrics_endpoint != ""
-  billing_metrics_client_secret_enabled = local.billing_metrics_enabled && var.billing_metrics_client_secret != ""
+  # Enterprise request metering, gated on billing_metrics_endpoint. The
+  # endpoint rides in as a plain env var; the mTLS material lives in Secret
+  # Manager (secrets.tf) and is injected as PEM-valued env vars, which the
+  # proxy accepts in place of file paths. Each PEM is wired only when the
+  # operator supplied it, so an empty ca_cert_pem falls back to the system
+  # trust store.
+  billing_metrics_enabled             = var.billing_metrics_endpoint != ""
+  billing_metrics_client_cert_enabled = local.billing_metrics_enabled && var.billing_metrics_client_cert_pem != ""
+  billing_metrics_client_key_enabled  = local.billing_metrics_enabled && var.billing_metrics_client_key_pem != ""
+  billing_metrics_ca_cert_enabled     = local.billing_metrics_enabled && var.billing_metrics_ca_cert_pem != ""
 
   billing_metrics_env_kv = local.billing_metrics_enabled ? [
     { name = "LITELLM_BILLING_METRICS_ENDPOINT", value = var.billing_metrics_endpoint },
-    { name = "LITELLM_BILLING_METRICS_CLIENT_ID", value = var.billing_metrics_client_id },
-    { name = "LITELLM_BILLING_METRICS_TOKEN_URL", value = var.billing_metrics_token_url },
   ] : []
 
-  billing_metrics_env_secrets = local.billing_metrics_client_secret_enabled ? [
-    { name = "LITELLM_BILLING_METRICS_CLIENT_SECRET", secret = google_secret_manager_secret.billing_metrics_client_secret[0].id, version = "latest" },
-  ] : []
+  billing_metrics_env_secrets = concat(
+    local.billing_metrics_client_cert_enabled ? [
+      { name = "LITELLM_BILLING_METRICS_CLIENT_CERT", secret = google_secret_manager_secret.billing_metrics_client_cert[0].id, version = "latest" },
+    ] : [],
+    local.billing_metrics_client_key_enabled ? [
+      { name = "LITELLM_BILLING_METRICS_CLIENT_KEY", secret = google_secret_manager_secret.billing_metrics_client_key[0].id, version = "latest" },
+    ] : [],
+    local.billing_metrics_ca_cert_enabled ? [
+      { name = "LITELLM_BILLING_METRICS_CA_CERT", secret = google_secret_manager_secret.billing_metrics_ca_cert[0].id, version = "latest" },
+    ] : [],
+  )
 
   # Cloud Run v2 secret env vars use value_source.secret_key_ref pointing at a
   # secret resource ID. Shared between gateway and backend (the migrations
   # job has its own narrower env list — see migrations_env_secrets below).
   shared_env_secrets = concat(
     [
-      { name = "LITELLM_MASTER_KEY", secret = local.master_key_secret_id, version = "latest" },
-      { name = "DATABASE_PASSWORD", secret = local.db_password_secret_id, version = "latest" },
+      { name = "LITELLM_MASTER_KEY", secret = google_secret_manager_secret.master_key.id, version = "latest" },
+      { name = "DATABASE_PASSWORD", secret = google_secret_manager_secret.db_password.id, version = "latest" },
     ],
     var.litellm_license == "" ? [] : [
       { name = "LITELLM_LICENSE", secret = google_secret_manager_secret.license[0].id, version = "latest" },
@@ -103,7 +116,7 @@ locals {
     for k, v in var.backend_extra_env : { name = k, value = v }
   ]
 
-  model_store_env_kv = [
+  backend_default_env_kv = [
     { name = "STORE_MODEL_IN_DB", value = "true" },
   ]
   gateway_extra_secret_kv = [
@@ -131,12 +144,16 @@ locals {
     { name = "LITELLM_PGBOUNCER_MAX_CLIENT_CONN", value = tostring(var.gateway_pool_max_client_conn) },
   ] : []
 
-  image_entrypoint = "/app/docker-entrypoint.sh"
+  gateway_uvicorn_args = "--host 0.0.0.0 --port 4000 --workers ${var.gateway_num_workers}"
+  backend_uvicorn_args = "--host 0.0.0.0 --port 4001"
+
+  gateway_launch_cmd = "case \"$USE_DDTRACE\" in [Tt][Rr][Uu][Ee]) export DD_TRACE_OPENAI_ENABLED=\"False\"; exec ddtrace-run python -m gateway.launch ${local.gateway_uvicorn_args};; *) exec python -m gateway.launch ${local.gateway_uvicorn_args};; esac"
+  backend_launch_cmd = "case \"$USE_DDTRACE\" in [Tt][Rr][Uu][Ee]) export DD_TRACE_OPENAI_ENABLED=\"False\"; exec ddtrace-run uvicorn backend.main:app ${local.backend_uvicorn_args};; *) exec uvicorn backend.main:app ${local.backend_uvicorn_args};; esac"
 
   gateway_args = join(" && ", concat(
     local.redis_ca_fragment,
     local.database_url_fragment,
-    ["exec ${local.image_entrypoint} gateway --workers ${var.gateway_num_workers}"],
+    [local.gateway_launch_cmd],
   ))
 
   metrics_enabled       = var.create_runtime && var.gateway_metrics_port != null
@@ -157,7 +174,7 @@ locals {
   backend_args = join(" && ", concat(
     local.redis_ca_fragment,
     local.database_url_fragment,
-    ["exec ${local.image_entrypoint} backend"],
+    [local.backend_launch_cmd],
   ))
 
   collector_address = "tcp://127.0.0.1:${var.collector_port}"
@@ -169,17 +186,7 @@ locals {
     { name = "LITELLM_COLLECTOR_DRAIN_TIMEOUT_SECONDS", value = tostring(var.collector_drain_timeout_seconds) },
   ] : []
 
-  gateway_env_kv = concat(
-    local.shared_env_kv,
-    [for e in local.model_store_env_kv : e if !contains(concat(keys(var.gateway_extra_env), keys(var.gateway_extra_secrets)), e.name)],
-    local.gateway_otel_env_kv,
-    local.billing_metrics_env_kv,
-    local.gateway_extra_env_kv,
-    local.proxy_config_env,
-    local.metrics_env_kv,
-    local.gateway_pool_env,
-    local.collector_env_kv,
-  )
+  gateway_env_kv      = concat(local.shared_env_kv, local.gateway_otel_env_kv, local.billing_metrics_env_kv, local.gateway_extra_env_kv, local.proxy_config_env, local.metrics_env_kv, local.gateway_pool_env, local.collector_env_kv)
   gateway_env_secrets = concat(local.shared_env_secrets, local.otel_env_secrets, local.billing_metrics_env_secrets, local.gateway_extra_secret_kv)
 
   collector_env_kv_all = concat(
@@ -195,12 +202,13 @@ locals {
   collector_args = join(" && ", concat(
     local.redis_ca_fragment,
     local.database_url_fragment,
-    ["exec ${local.image_entrypoint} collector"],
+    ["exec python -m litellm.proxy.collector"],
   ))
 
-  # run.py assembles DATABASE_URL from these discrete vars itself, so the
-  # migrations Job only needs writer-side DB env (no read replica, no
-  # proxy_config, no master key).
+  # Env shipped to the migrations Job. The migrations image runs run.py
+  # which assembles DATABASE_URL from these discrete vars itself, so we
+  # only need writer-side DB env (no read replica, no proxy_config, no
+  # master key).
   migrations_env_kv = [
     { name = "DATABASE_HOST", value = google_sql_database_instance.writer.private_ip_address },
     { name = "DATABASE_PORT", value = "5432" },
@@ -209,7 +217,7 @@ locals {
   ]
 
   migrations_env_secrets = [
-    { name = "DATABASE_PASSWORD", secret = local.db_password_secret_id, version = "latest" },
+    { name = "DATABASE_PASSWORD", secret = google_secret_manager_secret.db_password.id, version = "latest" },
   ]
 }
 
@@ -217,12 +225,11 @@ locals {
 resource "google_cloud_run_v2_service" "gateway" {
   count = var.create_runtime ? 1 : 0
 
-  name                 = "${local.name}-gateway"
-  location             = var.region
-  ingress              = var.private_ingress == null ? "INGRESS_TRAFFIC_INTERNAL_LOAD_BALANCER" : "INGRESS_TRAFFIC_INTERNAL_ONLY"
-  invoker_iam_disabled = var.private_ingress != null
-  labels               = local.labels
-  deletion_protection  = false
+  name                = "${local.name}-gateway"
+  location            = var.region
+  ingress             = "INGRESS_TRAFFIC_INTERNAL_LOAD_BALANCER"
+  labels              = local.labels
+  deletion_protection = false
 
   lifecycle {
     precondition {
@@ -232,7 +239,7 @@ resource "google_cloud_run_v2_service" "gateway" {
   }
 
   template {
-    service_account                  = local.runtime_service_account_email
+    service_account                  = google_service_account.runtime.email
     max_instance_request_concurrency = var.gateway_max_instance_request_concurrency
 
     vpc_access {
@@ -247,7 +254,7 @@ resource "google_cloud_run_v2_service" "gateway" {
 
     containers {
       name    = "gateway"
-      image   = local.image
+      image   = local.gateway_image
       command = ["sh", "-c"]
       args    = [local.gateway_args]
 
@@ -323,9 +330,10 @@ resource "google_cloud_run_v2_service" "gateway" {
     dynamic "containers" {
       for_each = local.metrics_enabled ? [1] : []
       content {
-        name  = "metrics"
-        image = local.image
-        args  = ["metrics", "--port", tostring(var.gateway_metrics_port)]
+        name    = "metrics"
+        image   = local.gateway_image
+        command = ["python", "-m", "litellm.proxy.prometheus_metrics_server"]
+        args    = ["--port", tostring(var.gateway_metrics_port)]
 
         dynamic "env" {
           for_each = local.metrics_env_kv
@@ -388,7 +396,7 @@ resource "google_cloud_run_v2_service" "gateway" {
       for_each = var.collector_enabled ? [1] : []
       content {
         name    = "spend-collector"
-        image   = local.image
+        image   = local.gateway_image
         command = ["sh", "-c"]
         args    = [local.collector_args]
 
@@ -473,7 +481,9 @@ resource "google_cloud_run_v2_service" "gateway" {
     google_secret_manager_secret_iam_member.license,
     google_secret_manager_secret_iam_member.extras,
     google_secret_manager_secret_iam_member.otel_headers,
-    google_secret_manager_secret_iam_member.billing_metrics_client_secret,
+    google_secret_manager_secret_iam_member.billing_metrics_client_cert,
+    google_secret_manager_secret_iam_member.billing_metrics_client_key,
+    google_secret_manager_secret_iam_member.billing_metrics_ca_cert,
     google_secret_manager_secret_iam_member.metrics_run_monitoring,
     google_project_iam_member.runtime_metric_writer,
     google_storage_bucket_iam_member.proxy_config_runtime,
@@ -488,15 +498,14 @@ resource "google_cloud_run_v2_service" "gateway" {
 resource "google_cloud_run_v2_service" "backend" {
   count = var.create_runtime ? 1 : 0
 
-  name                 = "${local.name}-backend"
-  location             = var.region
-  ingress              = var.private_ingress == null ? "INGRESS_TRAFFIC_INTERNAL_LOAD_BALANCER" : "INGRESS_TRAFFIC_INTERNAL_ONLY"
-  invoker_iam_disabled = var.private_ingress != null
-  labels               = local.labels
-  deletion_protection  = false
+  name                = "${local.name}-backend"
+  location            = var.region
+  ingress             = "INGRESS_TRAFFIC_INTERNAL_LOAD_BALANCER"
+  labels              = local.labels
+  deletion_protection = false
 
   template {
-    service_account                  = local.runtime_service_account_email
+    service_account                  = google_service_account.runtime.email
     max_instance_request_concurrency = var.backend_max_instance_request_concurrency
 
     vpc_access {
@@ -510,7 +519,7 @@ resource "google_cloud_run_v2_service" "backend" {
     }
 
     containers {
-      image   = local.image
+      image   = local.backend_image
       command = ["sh", "-c"]
       args    = [local.backend_args]
 
@@ -526,7 +535,7 @@ resource "google_cloud_run_v2_service" "backend" {
       }
 
       dynamic "env" {
-        for_each = concat(local.shared_env_kv, local.model_store_env_kv, local.backend_otel_env_kv, local.billing_metrics_env_kv, local.backend_extra_env_kv, local.proxy_config_env, local.metrics_env_kv)
+        for_each = concat(local.shared_env_kv, local.backend_default_env_kv, local.backend_otel_env_kv, local.billing_metrics_env_kv, local.backend_extra_env_kv, local.proxy_config_env, local.metrics_env_kv)
         content {
           name  = env.value.name
           value = env.value.value
@@ -594,7 +603,9 @@ resource "google_cloud_run_v2_service" "backend" {
     google_secret_manager_secret_iam_member.ui_password,
     google_secret_manager_secret_iam_member.extras,
     google_secret_manager_secret_iam_member.otel_headers,
-    google_secret_manager_secret_iam_member.billing_metrics_client_secret,
+    google_secret_manager_secret_iam_member.billing_metrics_client_cert,
+    google_secret_manager_secret_iam_member.billing_metrics_client_key,
+    google_secret_manager_secret_iam_member.billing_metrics_ca_cert,
     google_storage_bucket_iam_member.proxy_config_runtime,
     google_sql_user.app,
     terraform_data.migration,
@@ -608,22 +619,14 @@ resource "google_cloud_run_v2_service" "backend" {
 resource "google_cloud_run_v2_service" "ui" {
   count = var.create_runtime ? 1 : 0
 
-  name                 = "${local.name}-ui"
-  location             = var.region
-  ingress              = var.private_ingress == null ? "INGRESS_TRAFFIC_INTERNAL_LOAD_BALANCER" : "INGRESS_TRAFFIC_INTERNAL_ONLY"
-  invoker_iam_disabled = var.private_ingress != null
-  labels               = local.labels
-  deletion_protection  = false
-
-  lifecycle {
-    precondition {
-      condition     = lower(local.planned_ui_account_email) != lower(local.planned_runtime_account_email)
-      error_message = "The Cloud Run UI and LiteLLM runtime must use distinct service accounts."
-    }
-  }
+  name                = "${local.name}-ui"
+  location            = var.region
+  ingress             = "INGRESS_TRAFFIC_INTERNAL_LOAD_BALANCER"
+  labels              = local.labels
+  deletion_protection = false
 
   template {
-    service_account                  = var.ui_service_account_email == null ? google_service_account.ui_runtime[0].email : var.ui_service_account_email
+    service_account                  = google_service_account.ui_runtime[0].email
     max_instance_request_concurrency = var.ui_max_instance_request_concurrency
 
     scaling {
@@ -632,8 +635,7 @@ resource "google_cloud_run_v2_service" "ui" {
     }
 
     containers {
-      image = local.image
-      args  = ["ui"]
+      image = local.ui_image
 
       ports {
         container_port = 3000
@@ -665,7 +667,7 @@ resource "google_cloud_run_v2_service" "ui" {
 # (LITELLM_MASTER_KEY); these IAM bindings just open up Cloud Run's invoker
 # gate so the LB request makes it to the container.
 resource "google_cloud_run_v2_service_iam_member" "gateway_allusers" {
-  count = local.public_lb ? 1 : 0
+  count = var.create_runtime ? 1 : 0
 
   project  = var.project_id
   location = google_cloud_run_v2_service.gateway[0].location
@@ -675,7 +677,7 @@ resource "google_cloud_run_v2_service_iam_member" "gateway_allusers" {
 }
 
 resource "google_cloud_run_v2_service_iam_member" "backend_allusers" {
-  count = local.public_lb ? 1 : 0
+  count = var.create_runtime ? 1 : 0
 
   project  = var.project_id
   location = google_cloud_run_v2_service.backend[0].location
@@ -685,7 +687,7 @@ resource "google_cloud_run_v2_service_iam_member" "backend_allusers" {
 }
 
 resource "google_cloud_run_v2_service_iam_member" "ui_allusers" {
-  count = local.public_lb ? 1 : 0
+  count = var.create_runtime ? 1 : 0
 
   project  = var.project_id
   location = google_cloud_run_v2_service.ui[0].location
@@ -695,6 +697,9 @@ resource "google_cloud_run_v2_service_iam_member" "ui_allusers" {
 }
 
 # ---------- Migrations job ----------
+# Dedicated litellm-migrations image — slim, ENTRYPOINT runs run.py which
+# assembles DATABASE_URL from the DATABASE_* env vars and runs `prisma
+# migrate deploy`. No proxy_config, no master key, no shell wrapper.
 resource "google_cloud_run_v2_job" "migrations" {
   count = var.create_runtime ? 1 : 0
 
@@ -705,7 +710,7 @@ resource "google_cloud_run_v2_job" "migrations" {
 
   template {
     template {
-      service_account = local.runtime_service_account_email
+      service_account = google_service_account.runtime.email
 
       vpc_access {
         connector = google_vpc_access_connector.this[0].id
@@ -713,8 +718,7 @@ resource "google_cloud_run_v2_job" "migrations" {
       }
 
       containers {
-        image = local.image
-        args  = ["migrations"]
+        image = local.migrations_image
 
         # Prisma's Node + Rust engine plus the v2 migration resolver
         # routinely peaks above 1 GiB while applying the schema, so 2 GiB
